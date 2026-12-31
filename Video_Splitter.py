@@ -46,8 +46,8 @@ class VideoSplitterApp:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("680x540")
-        self.root.minsize(620, 500)
+        self.root.geometry("700x625")
+        self.root.minsize(650, 590)
         self.process = None
         self.busy = False
 
@@ -60,7 +60,7 @@ class VideoSplitterApp:
         outer = ttk.Frame(root, padding=18)
         outer.pack(fill="both", expand=True)
         ttk.Label(outer, text="Video Splitter", font=("Segoe UI", 20, "bold")).pack(anchor="w")
-        ttk.Label(outer, text="Split a large video into smaller clips and save them in a new folder.",
+        ttk.Label(outer, text="Split a large video into smaller clips, with optional file-size reduction.",
                   foreground="#555").pack(anchor="w", pady=(2, 16))
 
         file_box = ttk.LabelFrame(outer, text="1. Select video", padding=12)
@@ -93,15 +93,33 @@ class VideoSplitterApp:
         ttk.Entry(self.parts_frame, textvariable=self.parts_var, width=8).pack(side="left", padx=6)
         ttk.Label(self.parts_frame, text="parts").pack(side="left")
 
-        settings = ttk.LabelFrame(outer, text="3. Output settings", padding=12)
+        settings = ttk.LabelFrame(outer, text="3. Output quality and cut precision", padding=12)
         settings.pack(fill="x")
-        self.quality_var = tk.StringVar(value="fast")
-        ttk.Radiobutton(settings, text="Fast split (no re-encoding; original quality)",
-                        variable=self.quality_var, value="fast").pack(anchor="w")
-        ttk.Radiobutton(settings, text="More accurate cuts (re-encode; slower)",
-                        variable=self.quality_var, value="accurate").pack(anchor="w", pady=(5, 0))
+
+        quality_row = ttk.Frame(settings)
+        quality_row.pack(fill="x", anchor="w")
+        ttk.Label(quality_row, text="Output quality:").pack(side="left")
+        self.output_quality_var = tk.StringVar(value="original")
+        self.quality_combo = ttk.Combobox(
+            quality_row, textvariable=self.output_quality_var, state="readonly", width=28,
+            values=("Original quality", "720p - smaller file", "480p - much smaller file")
+        )
+        self.quality_combo.current(0)
+        self.quality_combo.pack(side="left", padx=(10, 0))
+        self.output_quality_var.trace_add("write", self.quality_changed)
+
+        ttk.Label(settings, text="Cut precision:").pack(anchor="w", pady=(12, 3))
+        self.cut_mode_var = tk.StringVar(value="fast")
+        ttk.Radiobutton(settings, text="Fast cuts (quick; boundaries may move to nearby keyframes)",
+                        variable=self.cut_mode_var, value="fast").pack(anchor="w")
+        ttk.Radiobutton(settings, text="More accurate cuts (re-encodes; takes longer)",
+                        variable=self.cut_mode_var, value="accurate").pack(anchor="w", pady=(5, 0))
+
+        self.quality_note_var = tk.StringVar()
+        ttk.Label(settings, textvariable=self.quality_note_var, foreground="#555",
+                  wraplength=620).pack(anchor="w", pady=(10, 0))
         ttk.Label(settings, text="A new folder named after the video will be created beside the original video.",
-                  foreground="#555", wraplength=600).pack(anchor="w", pady=(10, 0))
+                  foreground="#555", wraplength=620).pack(anchor="w", pady=(8, 0))
 
         action = ttk.Frame(outer)
         action.pack(fill="x", pady=(16, 8))
@@ -113,9 +131,28 @@ class VideoSplitterApp:
         ttk.Label(outer, textvariable=self.status_var, wraplength=620).pack(anchor="w", pady=(4, 6))
         self.progress = ttk.Progressbar(outer, mode="indeterminate")
         self.progress.pack(fill="x")
-        ttk.Label(outer, text="Fast split is recommended for most videos. Clip boundaries may vary slightly because of keyframes.",
+        ttk.Label(outer, text="Tip: 720p and 480p reduce resolution and re-encode the video. The resulting size depends on the original video and its content.",
                   foreground="#666", wraplength=620).pack(anchor="w", pady=(12, 0))
         self.update_mode()
+        self.quality_changed()
+
+    def quality_changed(self, *_):
+        quality = self.output_quality_var.get()
+        if quality == "Original quality":
+            self.quality_note_var.set(
+                "Original quality keeps the source resolution and avoids quality-reducing compression. "
+                "Fast cuts are quickest; accurate cuts re-encode at high quality."
+            )
+        elif quality.startswith("720p"):
+            self.quality_note_var.set(
+                "720p uses H.264 video compression (CRF 27) and AAC audio. It scales the video down only when needed."
+            )
+            self.cut_mode_var.set("accurate")
+        else:
+            self.quality_note_var.set(
+                "480p uses stronger H.264 compression (CRF 29) and AAC audio. It scales the video down only when needed."
+            )
+            self.cut_mode_var.set("accurate")
 
     def browse(self):
         path = filedialog.askopenfilename(title="Choose a video", filetypes=VIDEO_TYPES)
@@ -138,6 +175,7 @@ class VideoSplitterApp:
         if not ffmpeg:
             messagebox.showerror("FFmpeg not found", "The FFmpeg component is missing. Please reinstall this application package.")
             return
+
         if self.mode_var.get() == "duration":
             try:
                 seconds = float(self.duration_var.get()) * 60
@@ -157,6 +195,18 @@ class VideoSplitterApp:
                 return
             seconds = None
 
+        quality_label = self.output_quality_var.get()
+        if quality_label == "Original quality":
+            output_quality = "original"
+        elif quality_label.startswith("720p"):
+            output_quality = "720p"
+        else:
+            output_quality = "480p"
+
+        cut_mode = self.cut_mode_var.get()
+        if output_quality != "original":
+            cut_mode = "accurate"
+
         out_dir = video.parent / (safe_folder_name(video.stem) + "_clips")
         if out_dir.exists() and any(out_dir.iterdir()):
             if not messagebox.askyesno("Output folder exists",
@@ -170,9 +220,9 @@ class VideoSplitterApp:
         self.progress.start(10)
         self.status_var.set("Preparing video…")
         threading.Thread(target=self.worker, args=(ffmpeg, video, out_dir, seconds, parts,
-                                                   self.quality_var.get()), daemon=True).start()
+                                                   output_quality, cut_mode), daemon=True).start()
 
-    def worker(self, ffmpeg, video, out_dir, seconds, parts, quality):
+    def worker(self, ffmpeg, video, out_dir, seconds, parts, output_quality, cut_mode):
         try:
             if parts is not None:
                 ffprobe = find_ffprobe(ffmpeg)
@@ -184,15 +234,34 @@ class VideoSplitterApp:
                 seconds = float(result.stdout.strip()) / parts
 
             output_pattern = str(out_dir / "clip_%03d.mp4")
-            if quality == "fast":
-                cmd = [ffmpeg, "-hide_banner", "-y", "-i", str(video), "-map", "0",
-                       "-c", "copy", "-f", "segment", "-segment_time", str(seconds),
-                       "-reset_timestamps", "1", output_pattern]
+            if output_quality == "original" and cut_mode == "fast":
+                cmd = [ffmpeg, "-hide_banner", "-y", "-i", str(video), "-map", "0:v:0",
+                       "-map", "0:a?", "-c", "copy", "-f", "segment",
+                       "-segment_time", str(seconds), "-reset_timestamps", "1", output_pattern]
             else:
                 cmd = [ffmpeg, "-hide_banner", "-y", "-i", str(video), "-map", "0:v:0",
-                       "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                       "-c:a", "aac", "-f", "segment", "-segment_time", str(seconds),
-                       "-reset_timestamps", "1", output_pattern]
+                       "-map", "0:a?"]
+
+                if output_quality == "720p":
+                    max_width, max_height, crf, audio_rate = "1280", "720", "27", "112k"
+                elif output_quality == "480p":
+                    max_width, max_height, crf, audio_rate = "854", "480", "29", "96k"
+                else:
+                    max_width, max_height, crf, audio_rate = None, None, "18", "192k"
+
+                if output_quality != "original":
+                    scale_filter = (
+                        f"scale=w='min({max_width},iw)':h='min({max_height},ih)':"
+                        "force_original_aspect_ratio=decrease:force_divisible_by=2"
+                    )
+                    cmd += ["-vf", scale_filter]
+
+                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf,
+                        "-c:a", "aac", "-b:a", audio_rate,
+                        "-force_key_frames", f"expr:gte(t,n_forced*{seconds})",
+                        "-f", "segment", "-segment_time", str(seconds),
+                        "-reset_timestamps", "1", output_pattern]
+
             self.process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                             text=True, encoding="utf-8", errors="replace")
             _, stderr = self.process.communicate()
@@ -201,11 +270,11 @@ class VideoSplitterApp:
             clips = list(out_dir.glob("clip_*.mp4"))
             if not clips:
                 raise RuntimeError("No clips were created. The selected file may not be supported.")
-            self.root.after(0, self.finished, True, len(clips), str(out_dir))
+            self.root.after(0, self.finished, len(clips), str(out_dir))
         except Exception as exc:
             self.root.after(0, self.failed, str(exc))
 
-    def finished(self, success, count, folder):
+    def finished(self, count, folder):
         self.busy = False
         self.process = None
         self.progress.stop()
