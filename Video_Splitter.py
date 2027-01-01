@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import shutil
+import time
 import threading
 import subprocess
 import tkinter as tk
@@ -15,7 +16,6 @@ VIDEO_TYPES = [
 ]
 
 def app_directory():
-    # In a PyInstaller one-file build, bundled files are extracted to _MEIPASS.
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS)
     return Path(__file__).resolve().parent
@@ -42,14 +42,37 @@ def safe_folder_name(name):
     name = re.sub(r'[<>:"/\\|?*]+', "_", name).strip(" .")
     return name or "Video"
 
+def format_time(value):
+    if value is None or value < 0:
+        return "Calculating…"
+    value = int(value)
+    hours, rem = divmod(value, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+def probe_duration(ffmpeg, video):
+    ffprobe = find_ffprobe(ffmpeg)
+    if not ffprobe:
+        raise RuntimeError("FFprobe is missing. Please rebuild the application using the supplied GitHub Actions workflow.")
+    cmd = [ffprobe, "-v", "error", "-show_entries", "format=duration",
+           "-of", "default=noprint_wrappers=1:nokey=1", str(video)]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    duration = float(result.stdout.strip())
+    if duration <= 0:
+        raise RuntimeError("Could not determine the video duration.")
+    return duration
+
 class VideoSplitterApp:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("700x625")
-        self.root.minsize(650, 590)
+        self.root.geometry("720x700")
+        self.root.minsize(660, 650)
         self.process = None
         self.busy = False
+        self.started_at = None
+        self.total_duration = 0.0
+        self.last_percent = 0.0
 
         style = ttk.Style()
         try:
@@ -95,7 +118,6 @@ class VideoSplitterApp:
 
         settings = ttk.LabelFrame(outer, text="3. Output quality and cut precision", padding=12)
         settings.pack(fill="x")
-
         quality_row = ttk.Frame(settings)
         quality_row.pack(fill="x", anchor="w")
         ttk.Label(quality_row, text="Output quality:").pack(side="left")
@@ -114,12 +136,11 @@ class VideoSplitterApp:
                         variable=self.cut_mode_var, value="fast").pack(anchor="w")
         ttk.Radiobutton(settings, text="More accurate cuts (re-encodes; takes longer)",
                         variable=self.cut_mode_var, value="accurate").pack(anchor="w", pady=(5, 0))
-
         self.quality_note_var = tk.StringVar()
         ttk.Label(settings, textvariable=self.quality_note_var, foreground="#555",
-                  wraplength=620).pack(anchor="w", pady=(10, 0))
+                  wraplength=650).pack(anchor="w", pady=(10, 0))
         ttk.Label(settings, text="A new folder named after the video will be created beside the original video.",
-                  foreground="#555", wraplength=620).pack(anchor="w", pady=(8, 0))
+                  foreground="#555", wraplength=650).pack(anchor="w", pady=(8, 0))
 
         action = ttk.Frame(outer)
         action.pack(fill="x", pady=(16, 8))
@@ -127,12 +148,23 @@ class VideoSplitterApp:
         self.start_btn.pack(side="left")
         self.cancel_btn = ttk.Button(action, text="Cancel", command=self.cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=8)
+
+        progress_box = ttk.LabelFrame(outer, text="Processing progress", padding=12)
+        progress_box.pack(fill="x", pady=(8, 0))
         self.status_var = tk.StringVar(value="Ready. Select a video to begin.")
-        ttk.Label(outer, textvariable=self.status_var, wraplength=620).pack(anchor="w", pady=(4, 6))
-        self.progress = ttk.Progressbar(outer, mode="indeterminate")
+        ttk.Label(progress_box, textvariable=self.status_var, wraplength=650).pack(anchor="w", pady=(0, 8))
+        self.progress = ttk.Progressbar(progress_box, mode="determinate", maximum=100, value=0)
         self.progress.pack(fill="x")
-        ttk.Label(outer, text="Tip: 720p and 480p reduce resolution and re-encode the video. The resulting size depends on the original video and its content.",
-                  foreground="#666", wraplength=620).pack(anchor="w", pady=(12, 0))
+        stats = ttk.Frame(progress_box)
+        stats.pack(fill="x", pady=(8, 0))
+        self.percent_var = tk.StringVar(value="0%")
+        self.elapsed_var = tk.StringVar(value="Elapsed: 00:00:00")
+        self.remaining_var = tk.StringVar(value="Remaining: —")
+        ttk.Label(stats, textvariable=self.percent_var, font=("Segoe UI", 11, "bold")).pack(side="left")
+        ttk.Label(stats, textvariable=self.elapsed_var).pack(side="left", padx=(22, 0))
+        ttk.Label(stats, textvariable=self.remaining_var).pack(side="right")
+        ttk.Label(outer, text="Tip: Fast cuts with Original quality are quickest because they do not re-encode the video. 720p and 480p re-encode to reduce file size.",
+                  foreground="#666", wraplength=650).pack(anchor="w", pady=(12, 0))
         self.update_mode()
         self.quality_changed()
 
@@ -140,17 +172,16 @@ class VideoSplitterApp:
         quality = self.output_quality_var.get()
         if quality == "Original quality":
             self.quality_note_var.set(
-                "Original quality keeps the source resolution and avoids quality-reducing compression. "
-                "Fast cuts are quickest; accurate cuts re-encode at high quality."
+                "Original quality keeps the source resolution. Fast cuts copy the original streams; accurate cuts re-encode."
             )
         elif quality.startswith("720p"):
             self.quality_note_var.set(
-                "720p uses H.264 video compression (CRF 27) and AAC audio. It scales the video down only when needed."
+                "720p uses H.264 compression (CRF 27) and AAC audio. It scales down only when needed. Re-encoding is required."
             )
             self.cut_mode_var.set("accurate")
         else:
             self.quality_note_var.set(
-                "480p uses stronger H.264 compression (CRF 29) and AAC audio. It scales the video down only when needed."
+                "480p uses stronger H.264 compression (CRF 29) and AAC audio. It scales down only when needed. Re-encoding is required."
             )
             self.cut_mode_var.set("accurate")
 
@@ -173,7 +204,7 @@ class VideoSplitterApp:
             return
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
-            messagebox.showerror("FFmpeg not found", "The FFmpeg component is missing. Please reinstall this application package.")
+            messagebox.showerror("FFmpeg not found", "The FFmpeg component is missing. Please rebuild this application package.")
             return
 
         if self.mode_var.get() == "duration":
@@ -195,14 +226,8 @@ class VideoSplitterApp:
                 return
             seconds = None
 
-        quality_label = self.output_quality_var.get()
-        if quality_label == "Original quality":
-            output_quality = "original"
-        elif quality_label.startswith("720p"):
-            output_quality = "720p"
-        else:
-            output_quality = "480p"
-
+        q = self.output_quality_var.get()
+        output_quality = "original" if q == "Original quality" else ("720p" if q.startswith("720p") else "480p")
         cut_mode = self.cut_mode_var.get()
         if output_quality != "original":
             cut_mode = "accurate"
@@ -215,58 +240,107 @@ class VideoSplitterApp:
         out_dir.mkdir(exist_ok=True)
 
         self.busy = True
+        self.started_at = time.monotonic()
+        self.total_duration = 0.0
+        self.last_percent = 0.0
+        self.progress.configure(value=0)
+        self.percent_var.set("0%")
+        self.elapsed_var.set("Elapsed: 00:00:00")
+        self.remaining_var.set("Remaining: Calculating…")
         self.start_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
-        self.progress.start(10)
-        self.status_var.set("Preparing video…")
+        self.status_var.set("Checking video and preparing FFmpeg…")
         threading.Thread(target=self.worker, args=(ffmpeg, video, out_dir, seconds, parts,
                                                    output_quality, cut_mode), daemon=True).start()
+        self.update_clock()
+
+    def update_clock(self):
+        if not self.busy or self.started_at is None:
+            return
+        elapsed = time.monotonic() - self.started_at
+        self.elapsed_var.set("Elapsed: " + format_time(elapsed))
+        self.root.after(500, self.update_clock)
+
+    def report_progress(self, media_seconds, total, stage):
+        if total <= 0:
+            return
+        percent = max(0.0, min(99.5, media_seconds / total * 100.0))
+        elapsed = max(0.01, time.monotonic() - self.started_at)
+        speed = media_seconds / elapsed if media_seconds > 0 else 0
+        remaining = (total - media_seconds) / speed if speed > 0 else None
+        self.root.after(0, self.apply_progress, percent, remaining, stage)
+
+    def apply_progress(self, percent, remaining, stage):
+        if not self.busy:
+            return
+        self.last_percent = max(self.last_percent, percent)
+        self.progress.configure(value=self.last_percent)
+        self.percent_var.set(f"{self.last_percent:.1f}%")
+        self.remaining_var.set("Remaining: " + format_time(remaining))
+        self.status_var.set(stage)
 
     def worker(self, ffmpeg, video, out_dir, seconds, parts, output_quality, cut_mode):
         try:
+            total = probe_duration(ffmpeg, video)
             if parts is not None:
-                ffprobe = find_ffprobe(ffmpeg)
-                if not ffprobe:
-                    raise RuntimeError("The FFprobe component is missing.")
-                probe_cmd = [ffprobe, "-v", "error", "-show_entries", "format=duration",
-                             "-of", "default=noprint_wrappers=1:nokey=1", str(video)]
-                result = subprocess.run(probe_cmd, capture_output=True, text=True, check=True)
-                seconds = float(result.stdout.strip()) / parts
-
+                seconds = total / parts
+            self.total_duration = total
+            self.root.after(0, self.status_var.set, "Starting FFmpeg…")
             output_pattern = str(out_dir / "clip_%03d.mp4")
+
             if output_quality == "original" and cut_mode == "fast":
                 cmd = [ffmpeg, "-hide_banner", "-y", "-i", str(video), "-map", "0:v:0",
                        "-map", "0:a?", "-c", "copy", "-f", "segment",
                        "-segment_time", str(seconds), "-reset_timestamps", "1", output_pattern]
+                stage = "Splitting without re-encoding (fast mode)…"
             else:
-                cmd = [ffmpeg, "-hide_banner", "-y", "-i", str(video), "-map", "0:v:0",
-                       "-map", "0:a?"]
-
+                cmd = [ffmpeg, "-hide_banner", "-y", "-i", str(video), "-map", "0:v:0", "-map", "0:a?"]
                 if output_quality == "720p":
                     max_width, max_height, crf, audio_rate = "1280", "720", "27", "112k"
                 elif output_quality == "480p":
                     max_width, max_height, crf, audio_rate = "854", "480", "29", "96k"
                 else:
                     max_width, max_height, crf, audio_rate = None, None, "18", "192k"
-
                 if output_quality != "original":
                     scale_filter = (
                         f"scale=w='min({max_width},iw)':h='min({max_height},ih)':"
                         "force_original_aspect_ratio=decrease:force_divisible_by=2"
                     )
                     cmd += ["-vf", scale_filter]
-
-                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf,
+                cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", crf,
                         "-c:a", "aac", "-b:a", audio_rate,
                         "-force_key_frames", f"expr:gte(t,n_forced*{seconds})",
                         "-f", "segment", "-segment_time", str(seconds),
                         "-reset_timestamps", "1", output_pattern]
+                stage = "Re-encoding with the faster ultrafast preset…"
 
-            self.process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                            text=True, encoding="utf-8", errors="replace")
-            _, stderr = self.process.communicate()
-            if self.process.returncode != 0:
-                raise RuntimeError(stderr[-2500:] or "FFmpeg reported an error.")
+            cmd[1:1] = ["-progress", "pipe:1", "-nostats"]
+            self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            text=True, encoding="utf-8", errors="replace", bufsize=1)
+            error_lines = []
+            last_media_time = 0.0
+            for line in self.process.stdout:
+                line = line.strip()
+                if line:
+                    error_lines.append(line)
+                    if len(error_lines) > 35:
+                        error_lines.pop(0)
+                if line.startswith("out_time_ms="):
+                    try:
+                        last_media_time = int(line.split("=", 1)[1]) / 1_000_000
+                        self.report_progress(last_media_time, total, stage)
+                    except ValueError:
+                        pass
+                elif line.startswith("out_time="):
+                    try:
+                        h, m, s = line.split("=", 1)[1].split(":")
+                        last_media_time = int(h) * 3600 + int(m) * 60 + float(s)
+                        self.report_progress(last_media_time, total, stage)
+                    except (ValueError, TypeError):
+                        pass
+            return_code = self.process.wait()
+            if return_code != 0:
+                raise RuntimeError("\n".join(error_lines[-18:]) or "FFmpeg reported an error.")
             clips = list(out_dir.glob("clip_*.mp4"))
             if not clips:
                 raise RuntimeError("No clips were created. The selected file may not be supported.")
@@ -277,10 +351,12 @@ class VideoSplitterApp:
     def finished(self, count, folder):
         self.busy = False
         self.process = None
-        self.progress.stop()
+        self.progress.configure(value=100)
+        self.percent_var.set("100%")
+        self.remaining_var.set("Remaining: 00:00:00")
         self.start_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
-        self.status_var.set(f"Completed: {count} clip(s) created.\nSaved in: {folder}")
+        self.status_var.set(f"Completed successfully: {count} clip(s) created.\nSaved in: {folder}")
         messagebox.showinfo("Splitting complete", f"Created {count} clip(s).\n\nSaved in:\n{folder}")
         try:
             os.startfile(folder)
@@ -290,18 +366,20 @@ class VideoSplitterApp:
     def failed(self, error):
         self.busy = False
         self.process = None
-        self.progress.stop()
         self.start_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
-        self.status_var.set("Splitting failed. See the error message.")
+        self.status_var.set("Splitting failed or was cancelled.")
         messagebox.showerror("Splitting failed", error)
 
     def cancel(self):
         if self.process and self.process.poll() is None:
-            self.process.terminate()
             self.status_var.set("Cancellation requested…")
+            try:
+                self.process.terminate()
+            except Exception:
+                pass
         else:
-            self.status_var.set("No active process to cancel.")
+            self.status_var.set("Preparing; cancellation will be available once FFmpeg starts.")
 
 if __name__ == "__main__":
     root = tk.Tk()
